@@ -251,8 +251,8 @@ async def _handle_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 fl.log_event("Takeoff requested via WS")
             success = await asyncio.to_thread(tello.takeoff)
             if fl and success:
-                fl.log_event("Takeoff success")
-            msg_text = '離陸しました' if success else '離陸に失敗しました（バッテリー残量や機体状態を確認してください）'
+                fl.log_event("Takeoff success (auto altitude 30cm)")
+            msg_text = '離陸し高度を約30cmへ調整しました' if success else '離陸に失敗しました（バッテリー残量や機体状態を確認してください）'
             return {'type': 'takeoff_response', 'success': success, 'message': msg_text}
 
         elif msg_type == 'land':
@@ -316,6 +316,7 @@ async def _handle_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             lt = _app_state['linetrace']
             tello = _app_state['tello']
             if tello.is_flying:
+                lt.reset_gyro_heading()
                 lt.active = True
                 if fl:
                     fl.log_event("LineTrace started via WS")
@@ -421,7 +422,7 @@ async def _handle_keyboard(msg: Dict[str, Any]) -> Dict[str, Any]:
             if fl:
                 fl.log_event("Takeoff via Key 'T'")
             success = await asyncio.to_thread(tello.takeoff)
-            msg_text = '離陸しました' if success else '離陸に失敗しました（バッテリー残量や機体状態を確認してください）'
+            msg_text = '離陸し高度を約30cmへ調整しました' if success else '離陸に失敗しました（バッテリー残量や機体状態を確認してください）'
             return {'type': 'keyboard_response', 'success': success, 'action': 'takeoff', 'message': msg_text}
         elif key == 'l':
             if not tello.is_connected:

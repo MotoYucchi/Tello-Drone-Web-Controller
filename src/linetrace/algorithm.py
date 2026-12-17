@@ -334,9 +334,9 @@ class LineTraceAlgorithm:
         corner_dir: str
     ) -> None:
         """機体モードに応じたRC制御値(lr, fb, yaw)を計算"""
-        base_speed = getattr(params, 'forward_speed', 15)
-        deadzone = getattr(params, 'deadzone', 20.0)
-        yaw_limit = getattr(params, 'yaw_limit', 60.0)
+        base_speed = getattr(params, 'forward_speed', 52)
+        deadzone = getattr(params, 'deadzone', 15.0)
+        yaw_limit = getattr(params, 'yaw_limit', 35.0)
 
         # 滑らかな不感帯の適用 (段差ジャンプを排除しゼロから緩やかに立ち上げる)
         if abs(offset_dx) <= deadzone:
@@ -364,7 +364,7 @@ class LineTraceAlgorithm:
 
             # 前進速度: コーナー検出時は設定されたコーナー速度を適用
             if is_corner:
-                corner_speed = int(getattr(params, 'corner_forward_speed', 8))
+                corner_speed = int(getattr(params, 'corner_forward_speed', 30))
                 fb = max(1, min(100, corner_speed))
                 if corner_dir == 'right':
                     yaw = 30
@@ -392,8 +392,8 @@ class LineTraceAlgorithm:
             lr = 0
 
             if is_corner:
-                # コーナー旋回時の前進速度 (手動設定値 1〜100)
-                corner_speed = int(getattr(params, 'corner_forward_speed', 8))
+                # コーナー旋回時の前進速度 (手動設定値 26〜30)
+                corner_speed = int(getattr(params, 'corner_forward_speed', 30))
                 fb = max(1, min(100, corner_speed))
                 corner_yaw = min(yaw_limit, 45.0)
                 yaw = int(corner_yaw if corner_dir == 'right' else -corner_yaw)

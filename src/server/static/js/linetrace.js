@@ -109,7 +109,15 @@ const LineTraceUI = {
         }
 
 
-        // Checkboxes
+        // Checkboxes & Anti-Reverse Direction
+        const chkAntiReverse = document.getElementById('ltAntiReverse');
+        if (chkAntiReverse) {
+            chkAntiReverse.addEventListener('change', () => this._sendParams());
+        }
+        const selCourseDir = document.getElementById('ltCourseDirection');
+        if (selCourseDir) {
+            selCourseDir.addEventListener('change', () => this._sendParams());
+        }
         const chkBacktrack = document.getElementById('ltLostBacktrack');
         if (chkBacktrack) {
             chkBacktrack.addEventListener('change', () => this._sendParams());
@@ -164,6 +172,14 @@ const LineTraceUI = {
             params['camera_mode'] = cameraModeSelect.value;
         }
 
+        const chkAntiReverse = document.getElementById('ltAntiReverse');
+        if (chkAntiReverse) {
+            params['anti_reverse'] = chkAntiReverse.checked;
+        }
+        const selCourseDir = document.getElementById('ltCourseDirection');
+        if (selCourseDir) {
+            params['course_direction'] = selCourseDir.value;
+        }
         const chkBacktrack = document.getElementById('ltLostBacktrack');
         if (chkBacktrack) {
             params['lost_backtrack'] = chkBacktrack.checked;
@@ -192,6 +208,14 @@ const LineTraceUI = {
             }
         }
 
+        if (params.anti_reverse !== undefined) {
+            const chk = document.getElementById('ltAntiReverse');
+            if (chk) chk.checked = !!params.anti_reverse;
+        }
+        if (params.course_direction !== undefined) {
+            const sel = document.getElementById('ltCourseDirection');
+            if (sel) sel.value = params.course_direction;
+        }
         if (params.lost_backtrack !== undefined) {
             const chk = document.getElementById('ltLostBacktrack');
             if (chk) chk.checked = !!params.lost_backtrack;
@@ -229,10 +253,18 @@ const LineTraceUI = {
         const el = document.getElementById('ltDetected');
         if (!el || !result) return;
 
-        if (result.detected) {
+        if (result.is_reverse_guard || result.tracking_state === 'reversing_guard') {
+            el.textContent = result.status_message || '逆走防止作動: 正規方位へ補正中';
+            el.style.color = '#f87171'; // 注意レッド
+        } else if (result.detected) {
             let text = `追従中 (dx:${result.offset_dx > 0 ? '+' : ''}${Math.round(result.offset_dx)}px, ${Math.round(result.angle_deg)}°)`;
             if (result.is_corner) {
                 text += ` [直角:${result.corner_dir === 'right' ? '右' : '左'}]`;
+            }
+            if (result.locked_direction === 'cw') {
+                text += ' [右回り維持]';
+            } else if (result.locked_direction === 'ccw') {
+                text += ' [左回り維持]';
             }
             el.textContent = text;
             el.style.color = '#4ade80'; // 明るいグリーン

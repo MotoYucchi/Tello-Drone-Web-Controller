@@ -221,9 +221,10 @@ def test_line_lost_auto_recovery_search():
 
     assert res_search.detected is False
     assert res_search.tracking_state == 'searching'
-    # 右にラインがあったので、右方向(yaw > 0)をスキャンしていること
+    # 右にラインがあったので、右方向(yaw > 0)をスキャンし、前進暴走せずバックトラック後退(fb <= 0)していること
     rc = engine.get_rc_values(res_search)
-    assert rc['fb'] == 0, "探索中は暴走を防ぐため前進速度はゼロ"
+    assert rc['fb'] <= 0, "探索中は暴走を防ぐため前進(fb > 0)しないこと"
+    assert rc['fb'] == -30, "デフォルトでバックトラック有効のため後退速度30で引き戻すこと"
     assert rc['yaw'] > 0, "直前位置(右)を自動スキャンしていること"
 
     # 3. ラインが再検出されたら、手動介入なしで即座に追従へ復帰
@@ -391,35 +392,44 @@ def test_lost_backtrack_mode():
 
 
 def test_corner_forward_speed_configurable():
-    """コーナー時の前進速度手動設定 (1〜100) の検証"""
+    """前進(38-64, Def 52)・コーナー(26-30, Def 30)・後退(Def 30)パラメータ範囲と反映の検証"""
     engine = LineTraceEngine()
     engine.apply_preset('red')
     engine.params.camera_mode = "standard"
     engine.active = True
 
+    # デフォルト値の検証
+    assert engine.params.forward_speed == 52
+    assert engine.params.corner_forward_speed == 30
+    assert engine.params.corner_recovery_back_speed == 30
+    assert engine.params.lost_backtrack is True
+    assert engine.params.anti_reverse is True
+    assert engine.params.course_direction == "auto"
+
     img_corner = np.zeros((360, 480, 3), dtype=np.uint8)
     cv2.line(img_corner, (240, 360), (240, 240), (0, 0, 255), 14)
     cv2.line(img_corner, (240, 240), (400, 240), (0, 0, 255), 14)
 
-    # 1. デフォルト設定 (corner_forward_speed=8)
-    engine.params.corner_forward_speed = 8
+    # 1. デフォルト設定 (corner_forward_speed=30)
     res1 = engine.process_frame(img_corner)
     assert res1.is_corner is True
     rc1 = engine.get_rc_values(res1)
-    assert rc1['fb'] == 8
+    assert rc1['fb'] == 30
 
-    # 2. 手動設定変更 (corner_forward_speed=25)
-    engine.set_params({'corner_forward_speed': 25})
-    assert engine.params.corner_forward_speed == 25
+    # 2. 手動設定変更 (corner_forward_speed=26)
+    engine.set_params({'corner_forward_speed': 26})
+    assert engine.params.corner_forward_speed == 26
     res2 = engine.process_frame(img_corner)
     rc2 = engine.get_rc_values(res2)
-    assert rc2['fb'] == 25
+    assert rc2['fb'] == 26
 
-    # 3. 範囲制限 (1〜100) のクランプ検証
-    engine.set_params({'corner_forward_speed': 150})
-    assert engine.params.corner_forward_speed == 100
-    engine.set_params({'corner_forward_speed': 0})
-    assert engine.params.corner_forward_speed == 1
+    # 3. 範囲制限 (forward: 38-64, corner: 26-30) のクランプ検証
+    engine.set_params({'corner_forward_speed': 150, 'forward_speed': 100})
+    assert engine.params.corner_forward_speed == 30
+    assert engine.params.forward_speed == 64
+    engine.set_params({'corner_forward_speed': 0, 'forward_speed': 10})
+    assert engine.params.corner_forward_speed == 26
+    assert engine.params.forward_speed == 38
 
     # 4. コーナー通過直後の直線追従で前進速度がスタックしないことの検証
     img_straight = np.zeros((360, 480, 3), dtype=np.uint8)
@@ -428,7 +438,7 @@ def test_corner_forward_speed_configurable():
     assert res_straight.detected is True
     assert res_straight.is_corner is False
     rc_straight = engine.get_rc_values(res_straight)
-    assert rc_straight['fb'] > 3, "コーナー後の直線で前進速度が低速ロック(fb<=3)してはいけません"
+    assert rc_straight['fb'] > 10, "コーナー後の直線で前進速度が低速ロックしてはいけません"
 
 
 def test_horizontal_segment_penalty_in_anchor_selection():
@@ -471,11 +481,11 @@ def test_filtered_derivative_anti_oscillation():
 
 
 def test_smooth_speed_under_sharp_turn():
-    """急旋回時でも前進速度が失速(ゼロまたは5未満)せず滑らかに維持されることの検証"""
+    """急旋回時でも前進速度が失速せず巡航範囲内で滑らかに維持されることの検証"""
     engine = LineTraceEngine()
     engine.apply_preset('red')
     engine.params.camera_mode = "standard"
-    engine.params.forward_speed = 12
+    engine.params.forward_speed = 52
     engine.active = True
 
     # 大きく傾いた斜め線 (急旋回が必要な状況)
@@ -485,8 +495,110 @@ def test_smooth_speed_under_sharp_turn():
     res = engine.process_frame(img)
     assert res.detected is True
     rc = engine.get_rc_values(res)
-    assert rc['fb'] >= 6, f"急旋回時に前進速度が失速しています: fb={rc['fb']}"
-    assert rc['fb'] <= 12, "前進速度が巡航速度を超えてはいけません"
+    assert rc['fb'] >= 20, f"急旋回時に前進速度が失速しています: fb={rc['fb']}"
+    assert rc['fb'] <= 52, "前進速度が巡航速度を超えてはいけません"
+
+
+def test_gyro_anti_reverse_cw_lock_and_guard():
+    """ジャイロ逆走防止: 右回り(CW)自動ロック・維持・左コーナー無視・180度逆走ブロックの検証"""
+    import time
+    engine = LineTraceEngine()
+    engine.apply_preset('red')
+    engine.active = True
+    engine.params.anti_reverse = True
+    engine.params.course_direction = 'auto'
+
+    img_straight = create_test_image_with_line("straight")
+    img_corner_right = create_test_image_with_line("corner_right")
+    img_corner_left = np.zeros((360, 480, 3), dtype=np.uint8)
+    cv2.line(img_corner_left, (240, 360), (240, 200), (0, 0, 255), 14)
+    cv2.line(img_corner_left, (240, 200), (80, 200), (0, 0, 255), 14)
+
+    # 1. Yaw=0° で直線開始 -> 基準方位 0° ロック
+    res0 = engine.process_frame(img_straight, current_yaw=0.0)
+    assert res0.expected_yaw_deg == 0.0
+    assert res0.locked_direction == 'none'
+    assert res0.is_reverse_guard is False
+
+    # 2. 最初の右コーナー検知 -> 右回り(CW)に自動ロック
+    res_c = engine.process_frame(img_corner_right, current_yaw=5.0)
+    assert res_c.locked_direction == 'cw'
+    assert res_c.is_corner is True
+    assert res_c.corner_dir == 'right'
+
+    # 3. 右回り維持中に左コーナーが誤検知されても無視されること
+    res_l = engine.process_frame(img_corner_left, current_yaw=5.0)
+    assert res_l.is_corner is False
+    assert res_l.corner_dir == 'none'
+
+    # 4. 正常な右90°旋回 (Yaw=+85°, 2.5秒経過後) -> 期待方位が +90° へ進行し通常追従
+    engine._last_edge_advance_time = time.time() - 3.0
+    res_edge2 = engine.process_frame(img_straight, current_yaw=85.0)
+    assert res_edge2.expected_yaw_deg == 90.0
+    assert res_edge2.is_reverse_guard is False
+    assert engine.get_rc_values(res_edge2)['fb'] > 0
+
+    # 5. 直後にオーバーシュートして 180° 逆向き (Yaw=-90°, 期待90°から±180°ズレ) -> 逆走防止作動！
+    res_rev = engine.process_frame(img_straight, current_yaw=-90.0)
+    assert res_rev.is_reverse_guard is True
+    assert res_rev.tracking_state == 'reversing_guard'
+    rc_rev = engine.get_rc_values(res_rev)
+    assert rc_rev['fb'] == 0, "逆走検知時は前進を即時停止すること"
+    assert rc_rev['yaw'] != 0, "正規方位へ戻す補正旋回が出力されること"
+
+
+def test_gyro_anti_reverse_ccw_lock_and_wraparound():
+    """ジャイロ逆走防止: 左回り(CCW)自動ロック・維持と±180度境界ラップアラウンド検証"""
+    import time
+    engine = LineTraceEngine()
+    engine.apply_preset('red')
+    engine.active = True
+    engine.params.anti_reverse = True
+    engine.params.course_direction = 'auto'
+
+    img_straight = create_test_image_with_line("straight")
+    img_corner_left = np.zeros((360, 480, 3), dtype=np.uint8)
+    cv2.line(img_corner_left, (240, 360), (240, 200), (0, 0, 255), 14)
+    cv2.line(img_corner_left, (240, 200), (80, 200), (0, 0, 255), 14)
+
+    # 1. Yaw=-130° で開始し左コーナー検知 -> CCW 自動ロック
+    engine.process_frame(img_straight, current_yaw=-130.0)
+    res_c = engine.process_frame(img_corner_left, current_yaw=-135.0)
+    assert res_c.locked_direction == 'ccw'
+
+    # 2. 左90°旋回して ±180° を跨ぎ Yaw=+140° (期待 -130° - 90° = +140°) -> 正常更新
+    engine._last_edge_advance_time = time.time() - 3.0
+    res_wrap = engine.process_frame(img_straight, current_yaw=140.0)
+    assert res_wrap.expected_yaw_deg == 140.0
+    assert res_wrap.is_reverse_guard is False
+
+    # 3. 逆に右へ回りすぎて Yaw=-150° (期待+140°から+70°右へ逆行) -> 逆走防止作動！
+    res_rev = engine.process_frame(img_straight, current_yaw=-150.0)
+    assert res_rev.is_reverse_guard is True
+    assert engine.get_rc_values(res_rev)['fb'] == 0
+    assert engine.get_rc_values(res_rev)['yaw'] < 0, "左回り方向(+140°)へ戻す左旋回指令が出ること"
+
+
+def test_gyro_anti_reverse_guides_lost_search_direction():
+    """ジャイロ周回方向ロック中はラインロスト探索も維持中の周回方向を優先すること"""
+    import time
+    engine = LineTraceEngine()
+    engine.apply_preset('red')
+    engine.active = True
+    engine.params.anti_reverse = True
+    engine.params.course_direction = 'ccw'
+    engine.reset_gyro_heading()
+
+    # 右寄りの線を見た直後にロストしても、CCWロック中なので左(-yaw)へ探索すること
+    img_right = np.zeros((360, 480, 3), dtype=np.uint8)
+    cv2.line(img_right, (300, 360), (300, 100), (0, 0, 255), 14)
+    engine.process_frame(img_right, current_yaw=0.0)
+
+    blank = np.zeros((360, 480, 3), dtype=np.uint8)
+    engine._last_seen_time = time.time() - 0.8
+    res = engine.process_frame(blank, current_yaw=0.0)
+    assert res.tracking_state == 'searching'
+    assert engine.get_rc_values(res)['yaw'] < 0, "CCW維持中は左方向へスキャンすること"
 
 
 

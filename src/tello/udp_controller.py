@@ -394,8 +394,13 @@ class TelloUDPController:
     # 飛行制御コマンド
     # =========================================================================
 
-    def takeoff(self) -> bool:
-        """離陸"""
+    def takeoff(self, target_altitude_cm: Optional[int] = 30) -> bool:
+        """
+        離陸し、指定高度 (デフォルト 30cm) へ自動調整する。
+
+        Args:
+            target_altitude_cm: 離陸後の自動目標高度 (cm)。None の場合は自動調整しない。
+        """
         if not self.is_connected:
             logger.info("未接続のため自動接続を試行中...")
             if not self.connect():
@@ -415,9 +420,58 @@ class TelloUDPController:
         if (resp and 'ok' in resp.lower()) or self.status.get('height', 0) > 20:
             self.is_flying = True
             logger.info("離陸成功")
+            if target_altitude_cm is not None:
+                if self.sock is not None:
+                    # 実機離陸直後の安定化と最新テレメトリ(ToF)受信待ち
+                    time.sleep(0.4)
+                self.adjust_altitude_to(target_altitude_cm, after_takeoff=True)
             return True
         logger.error(f"離陸失敗 (応答: {resp})")
         return False
+
+    def adjust_altitude_to(
+        self,
+        target_cm: int = 30,
+        current_height_cm: Optional[int] = None,
+        after_takeoff: bool = False,
+    ) -> bool:
+        """
+        現在の高度から目標高度 (例: 30cm) へ自動移動する。
+        Tello SDK の move コマンド最小距離は 20cm のため、差が 20cm 以上の場合に調整を行う。
+        離陸直後(after_takeoff=True)でテレメトリが古い地面値(<45cm)または未取得の場合は
+        Tello 標準離陸高度 80cm を仮定して降下する。
+        """
+        if not self.is_flying:
+            return False
+
+        target_cm = max(20, min(500, int(target_cm)))
+
+        if current_height_cm is None:
+            tof = self.status.get('tof', 0)
+            h = self.status.get('height', 0)
+            min_valid = 45 if after_takeoff else 15
+            if isinstance(tof, (int, float)) and min_valid <= tof <= 400:
+                curr_h = int(round(tof))
+            elif isinstance(h, (int, float)) and min_valid <= h <= 400:
+                curr_h = int(round(h))
+            else:
+                # 離陸直後でテレメトリ未反映・古い地面値の場合は標準離陸高度 80cm を仮定
+                curr_h = 80
+        else:
+            curr_h = int(round(current_height_cm))
+
+        diff = curr_h - target_cm
+        if diff >= 20:
+            dist = min(diff, 200)
+            logger.info(f"離陸後の自動高度調整: 現在約{curr_h}cm -> 目標{target_cm}cm (down {dist}cm)")
+            return self.move('down', dist)
+        elif diff <= -20:
+            dist = min(-diff, 100)
+            logger.info(f"離陸後の自動高度調整: 現在約{curr_h}cm -> 目標{target_cm}cm (up {dist}cm)")
+            return self.move('up', dist)
+        else:
+            logger.info(f"高度はすでに目標付近です (現在約{curr_h}cm / 目標{target_cm}cm)")
+            return True
 
     def land(self) -> bool:
         """着陸"""

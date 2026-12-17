@@ -116,10 +116,10 @@ def test_rc_values_strict_clamp():
 def test_corner_slowdown_safety():
     """
     安全性テスト 5: 直角コーナーでの速度制御 (設定値 corner_forward_speed の適用)
-    直角コーナーを検出した際、手動設定されたコーナー速度 (1〜100) が反映され、
-    オーバースピードによるコースアウトを抑制すること。
+    直角コーナーを検出した際、手動設定されたコーナー速度 (26〜30) が反映され、
+    通常前進速度 (Def: 52) から減速してコースアウトを抑制すること。
     """
-    params = LineTraceParams(forward_speed=30, corner_forward_speed=8, yaw_limit=60.0)
+    params = LineTraceParams(forward_speed=52, corner_forward_speed=30, yaw_limit=35.0)
 
     # 直角コーナー判定時
     info = {}
@@ -129,7 +129,7 @@ def test_corner_slowdown_safety():
         is_corner=True, corner_dir='right'
     )
 
-    assert info['forward_speed'] == 8, "直角コーナー検出時に設定されたコーナー前進速度が適用されていません"
+    assert info['forward_speed'] == 30, "直角コーナー検出時に設定されたコーナー前進速度が適用されていません"
     assert info['forward_speed'] < params.forward_speed, "通常巡航速度から減速されていません"
     assert info['yaw_value'] > 0, "右コーナーに対して右旋回が指示されていません"
 
@@ -235,7 +235,35 @@ def test_takeoff_ensures_command_mode():
     assert 'takeoff' in sent_commands
     # command が takeoff より先に送信されていること
     assert sent_commands.index('command') < sent_commands.index('takeoff')
+    # 離陸後に高度30cmへ自動降下コマンド(down 50)が送信されていること
+    assert 'down 50' in sent_commands
+    assert sent_commands.index('takeoff') < sent_commands.index('down 50')
     assert tello.is_flying is True
+
+
+def test_takeoff_auto_altitude_30cm_with_telemetry():
+    """
+    安全性テスト 10b: テレメトリ高度(ToF)に応じた離陸後の30cm自動高度調整
+    """
+    tello = TelloUDPController()
+    sent_commands = []
+    tello.is_connected = True
+    tello.send_command = lambda cmd, timeout=7.0: (sent_commands.append(cmd), 'ok')[1]
+
+    # 1. ToF=90cm の場合 -> down 60
+    tello.status['tof'] = 90
+    assert tello.takeoff() is True
+    assert 'down 60' in sent_commands
+
+    # 2. 既に 35cm の場合 (差が20cm未満) -> 余計な上下移動を送らない
+    sent_commands.clear()
+    assert tello.adjust_altitude_to(30, current_height_cm=35) is True
+    assert sent_commands == []
+
+    # 3. 10cm の場合 -> up 20
+    sent_commands.clear()
+    assert tello.adjust_altitude_to(30, current_height_cm=10) is True
+    assert sent_commands == ['up 20']
 
 
 def test_disconnect_nonblocking_instant_on_battery_depletion():

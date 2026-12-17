@@ -31,7 +31,7 @@ def test_status(client):
 
 
 def test_linetrace_params(client):
-    # パラメータ設定テスト
+    # パラメータ設定テスト (前進: 38-64, 角: 26-30, 後退: Def 30, ジャイロ逆走防止)
     new_params = {
         "camera_mode": "downward",
         "h_min": 10,
@@ -41,27 +41,31 @@ def test_linetrace_params(client):
         "v_min": 100,
         "v_max": 255,
         "gaussian_ksize": 7,
-        "forward_speed": 20,
-        "corner_forward_speed": 25,
+        "forward_speed": 60,
+        "corner_forward_speed": 28,
         "deadzone": 15.0,
         "yaw_limit": 50.0,
-        "corner_recovery_back_speed": 48,
+        "corner_recovery_back_speed": 30,
         "corner_memory_sec": 15.0,
         "lost_auto_rotate": True,
         "lost_backtrack": True,
+        "anti_reverse": True,
+        "course_direction": "cw",
     }
     response = client.post("/api/linetrace/params", json=new_params)
     assert response.status_code == 200
     data = response.json()
     assert data["success"] is True
     assert data["params"]["camera_mode"] == "downward"
-    assert data["params"]["forward_speed"] == 20
-    assert data["params"]["corner_forward_speed"] == 25
+    assert data["params"]["forward_speed"] == 60
+    assert data["params"]["corner_forward_speed"] == 28
     assert data["params"]["gaussian_ksize"] == 7
-    assert data["params"]["corner_recovery_back_speed"] == 48
+    assert data["params"]["corner_recovery_back_speed"] == 30
     assert data["params"]["corner_memory_sec"] == 15.0
     assert data["params"]["lost_auto_rotate"] is True
     assert data["params"]["lost_backtrack"] is True
+    assert data["params"]["anti_reverse"] is True
+    assert data["params"]["course_direction"] == "cw"
 
 
 def test_screenshot_when_not_streaming(client):

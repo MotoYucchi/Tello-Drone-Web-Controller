@@ -63,8 +63,8 @@ class LineTraceParams:
     min_line_length: int = 15     # LSD検出線分の最小長 (ピクセル)
 
     # 制御パラメータ
-    forward_speed: int = 12       # 基準前進速度 (0-100, 初期値12でふらつきを防止)
-    corner_forward_speed: int = 8 # コーナー旋回時の前進速度 (1〜100, 手動設定可能)
+    forward_speed: int = 52       # 基準前進速度 (38-64, デフォルト52)
+    corner_forward_speed: int = 30 # コーナー旋回時の前進速度 (26-30, デフォルト30)
     deadzone: float = 15.0        # 不感帯 (ピクセル, スムースランプ適用)
     yaw_limit: float = 35.0       # 旋回リミット (-100〜100, 急旋回・過回転を防止)
     lr_limit: float = 25.0        # 改造機体 横移動リミット
@@ -80,10 +80,14 @@ class LineTraceParams:
     ema_alpha: float = 0.35       # EMA平滑化係数 (0.0〜1.0)
     auto_recovery: bool = True    # ラインロスト時の自動探索・復帰機能
     search_yaw_speed: int = 20    # 自動探索時の旋回速度
-    corner_recovery_back_speed: int = 10 # 通常機体でコーナー/ロスト時の後退速度 (0〜48)
+    corner_recovery_back_speed: int = 30 # 通常機体でコーナー/ロスト時の後退速度 (0〜48, デフォルト30)
     corner_memory_sec: float = 10.0      # コーナー検出情報の保持時間 (秒, 1.0〜20.0)
     lost_auto_rotate: bool = False      # ロスト時のホバリングで360度自動旋回探索
-    lost_backtrack: bool = False        # ロスト時に直前位置まで後退復帰 (非コーナー時も後退)
+    lost_backtrack: bool = True         # ロスト時に直前位置まで後退復帰 (デフォルト有効)
+
+    # ジャイロ逆走防止設定
+    anti_reverse: bool = True           # ジャイロYaw角による逆走防止を有効化
+    course_direction: str = "auto"      # "auto" (開始方向を自動維持), "cw" (右回り固定), "ccw" (左回り固定)
 
     # ROI設定 (通常機体)
     roi_top_ratio_standard: float = 0.50
@@ -123,8 +127,24 @@ class LineTraceResult:
     corner_pass_count: int = 0
     current_lap_sec: float = 0.0
     last_lap_sec: float = 0.0
+    # ジャイロ逆走防止ステータス
+    gyro_yaw_deg: Optional[float] = None
+    expected_yaw_deg: Optional[float] = None
+    locked_direction: str = 'none'   # 'none', 'cw' (右回り), 'ccw' (左回り)
+    is_reverse_guard: bool = False
     # 処理済みデバッグ画像
     debug_frame: Optional[np.ndarray] = None
+
+
+def _normalize_angle(deg: float) -> float:
+    """角度を (-180, 180] に正規化"""
+    a = (deg + 180.0) % 360.0 - 180.0
+    return 180.0 if a == -180.0 else a
+
+
+def _angle_diff(target: float, current: float) -> float:
+    """current から target への最短符号付き角度差 (-180, 180]。正=右回り(CW)、負=左回り(CCW)"""
+    return _normalize_angle(target - current)
 
 
 
@@ -165,6 +185,32 @@ class LineTraceEngine:
         self.last_lap_sec: float = 0.0
         self._last_corner_event_time: float = 0.0
 
+        # ジャイロYaw角による逆走防止状態
+        self._current_gyro_yaw: Optional[float] = None
+        self._expected_yaw: Optional[float] = None
+        self._locked_direction: str = 'none'  # 'none', 'cw' (右回り), 'ccw' (左回り)
+        self._last_edge_advance_time: float = 0.0
+
+    def update_gyro_yaw(self, yaw_deg: float) -> None:
+        """テレメトリから最新の機体ジャイロYaw角 (-180〜180度) を更新"""
+        try:
+            self._current_gyro_yaw = _normalize_angle(float(yaw_deg))
+        except (ValueError, TypeError):
+            pass
+
+    def reset_gyro_heading(self) -> None:
+        """ジャイロ逆走防止の基準方位と周回方向ロックをリセット"""
+        self._expected_yaw = self._current_gyro_yaw
+        c_dir = getattr(self.params, 'course_direction', 'auto')
+        if c_dir in ('cw', 'ccw'):
+            self._locked_direction = c_dir
+        else:
+            self._locked_direction = 'none'
+        self._last_edge_advance_time = 0.0
+        logger.info(
+            f"ジャイロ方位基準をリセットしました (基準Yaw={self._expected_yaw}, 方向={self._locked_direction})"
+        )
+
     def reset_lap_metrics(self) -> None:
         """周回カウンターとラップタイムをリセット"""
         self.lap_count = 0
@@ -173,6 +219,7 @@ class LineTraceEngine:
         self.current_lap_sec = 0.0
         self.last_lap_sec = 0.0
         self._last_corner_event_time = 0.0
+        self.reset_gyro_heading()
         logger.info("周回トラッキングデータをリセットしました")
 
 
@@ -183,15 +230,24 @@ class LineTraceEngine:
                 current_attr = getattr(self.params, key)
                 target_type = type(current_attr)
                 try:
-                    casted = target_type(val)
+                    if target_type is bool:
+                        casted = bool(val)
+                    else:
+                        casted = target_type(val)
                     if key == 'corner_forward_speed':
-                        casted = max(1, min(100, int(casted)))
+                        casted = max(26, min(30, int(casted)))
                     elif key == 'forward_speed':
-                        casted = max(0, min(100, int(casted)))
+                        casted = max(38, min(64, int(casted)))
                     elif key == 'corner_recovery_back_speed':
                         casted = max(0, min(48, int(casted)))
                     elif key == 'corner_memory_sec':
                         casted = max(0.5, min(30.0, float(casted)))
+                    elif key == 'course_direction':
+                        casted = str(val) if str(val) in ('auto', 'cw', 'ccw') else 'auto'
+                        if casted in ('cw', 'ccw'):
+                            self._locked_direction = casted
+                        else:
+                            self._locked_direction = 'none'
                     setattr(self.params, key, casted)
                 except (ValueError, TypeError):
                     setattr(self.params, key, val)
@@ -236,6 +292,10 @@ class LineTraceEngine:
             'corner_memory_sec': self.params.corner_memory_sec,
             'lost_auto_rotate': self.params.lost_auto_rotate,
             'lost_backtrack': self.params.lost_backtrack,
+            'anti_reverse': self.params.anti_reverse,
+            'course_direction': self.params.course_direction,
+            'locked_direction': self._locked_direction,
+            'expected_yaw_deg': self._expected_yaw,
             'course_type': getattr(self.params, 'course_type', 'square'),
             'lap_count': self.lap_count,
             'corner_pass_count': self.corner_pass_count,
@@ -245,13 +305,14 @@ class LineTraceEngine:
         }
 
 
-    def process_frame(self, frame: np.ndarray) -> LineTraceResult:
+    def process_frame(self, frame: np.ndarray, current_yaw: Optional[float] = None) -> LineTraceResult:
         """
         フレームを処理してライン検出結果を返す。
-        ダンピング制動、EMA平滑化、およびラインロスト時の自動復帰スキャンを統合。
+        ダンピング制動、EMA平滑化、ジャイロYaw角による逆走防止、およびラインロスト時の自動復帰スキャンを統合。
 
         Args:
             frame: BGR画像 (numpy配列)
+            current_yaw: 機体ジャイロYaw角 (-180〜180度)。Noneの場合は update_gyro_yaw() の最新値を使用。
 
         Returns:
             LineTraceResult
@@ -260,10 +321,24 @@ class LineTraceEngine:
         result = LineTraceResult()
         p = self.params
 
+        if current_yaw is not None:
+            self.update_gyro_yaw(current_yaw)
+
         now = time.time()
         dt = (now - self._prev_time) if self._prev_time > 0 else 0.033
         dt = max(0.01, min(0.2, dt))
         self._prev_time = now
+
+        # ジャイロ逆走防止の初期基準方位設定
+        gyro_yaw = self._current_gyro_yaw
+        anti_reverse_on = bool(getattr(p, 'anti_reverse', True)) and (gyro_yaw is not None)
+        if anti_reverse_on:
+            c_dir_param = getattr(p, 'course_direction', 'auto')
+            if c_dir_param in ('cw', 'ccw'):
+                self._locked_direction = c_dir_param
+            if self._expected_yaw is None:
+                self._expected_yaw = gyro_yaw
+                logger.info(f"ジャイロ逆走防止: 基準方位ロック expected_yaw={self._expected_yaw:.1f}° (dir={self._locked_direction})")
 
         try:
             detected, info, debug = LineTraceAlgorithm.process_image(
@@ -286,9 +361,48 @@ class LineTraceEngine:
                 self._last_seen_dx = float(info['offset_dx'])
                 self._last_seen_angle = float(info['angle_deg'])
 
+                # ジャイロ逆走防止: 維持中の周回方向と逆向きのコーナー誤検知を無視
+                corner_dir = str(info.get('corner_dir', 'none'))
+                if anti_reverse_on and self._locked_direction == 'cw' and corner_dir == 'left':
+                    corner_dir = 'none'
+                    info['is_corner'] = False
+                    info['corner_dir'] = 'none'
+                    result.is_corner = False
+                    result.corner_dir = 'none'
+                elif anti_reverse_on and self._locked_direction == 'ccw' and corner_dir == 'right':
+                    corner_dir = 'none'
+                    info['is_corner'] = False
+                    info['corner_dir'] = 'none'
+                    result.is_corner = False
+                    result.corner_dir = 'none'
+
+                # ジャイロ逆走防止: 初回コーナーまたは方位変化から右回り(CW)/左回り(CCW)を確定し、辺の期待方位を更新
+                if anti_reverse_on and self._expected_yaw is not None and gyro_yaw is not None:
+                    yaw_err = _angle_diff(gyro_yaw, self._expected_yaw)
+
+                    # 1. 自動モード時: 最初のコーナーまたは±55度以上の旋回で周回方向を確定・維持
+                    if self._locked_direction == 'none':
+                        if corner_dir == 'right' or yaw_err >= 55.0:
+                            self._locked_direction = 'cw'
+                            logger.info(f"周回方向を自動ロック: 右回り (CW) [yaw_err={yaw_err:+.1f}°, corner={corner_dir}]")
+                        elif corner_dir == 'left' or yaw_err <= -55.0:
+                            self._locked_direction = 'ccw'
+                            logger.info(f"周回方向を自動ロック: 左回り (CCW) [yaw_err={yaw_err:+.1f}°, corner={corner_dir}]")
+
+                    # 2. 期待方位の90度ステップ更新 (2.5秒デバウンスで180度一気進みを防止)
+                    can_advance = (now - self._last_edge_advance_time) >= 2.5
+                    if can_advance:
+                        if self._locked_direction == 'cw' and 55.0 <= yaw_err <= 125.0:
+                            self._expected_yaw = _normalize_angle(self._expected_yaw + 90.0)
+                            self._last_edge_advance_time = now
+                            logger.info(f"右回り(CW) 次の辺へ方位更新: expected_yaw={self._expected_yaw:.1f}°")
+                        elif self._locked_direction == 'ccw' and -125.0 <= yaw_err <= -55.0:
+                            self._expected_yaw = _normalize_angle(self._expected_yaw - 90.0)
+                            self._last_edge_advance_time = now
+                            logger.info(f"左回り(CCW) 次の辺へ方位更新: expected_yaw={self._expected_yaw:.1f}°")
+
                 # コーナー方向の記憶:
                 # 直前1〜2フレームで 'none' になっても、設定された保持時間(デフォルト10秒)だけ履歴を確実に保持する
-                corner_dir = str(info.get('corner_dir', 'none'))
                 memory_sec = getattr(p, 'corner_memory_sec', 10.0)
                 if corner_dir in ('right', 'left'):
                     self._last_corner_dir = corner_dir
@@ -384,6 +498,40 @@ class LineTraceEngine:
                 result.tracking_state = 'tracking'
                 result.status_message = 'ライン追従中'
 
+                # ジャイロ逆走防止ガード: 期待進行方位から逆走ゾーンへ逸脱した場合は前進を止め正規方位へ補正旋回
+                if anti_reverse_on and self._expected_yaw is not None and gyro_yaw is not None:
+                    yaw_err = _angle_diff(gyro_yaw, self._expected_yaw)
+                    is_reverse = False
+                    if self._locked_direction == 'cw':
+                        # 右回り維持中: -50°未満(左へ逆行) または +125°超(90°超過で逆走)
+                        is_reverse = (yaw_err < -50.0) or (yaw_err > 125.0)
+                    elif self._locked_direction == 'ccw':
+                        # 左回り維持中: +50°超(右へ逆行) または -125°未満(90°超過で逆走)
+                        is_reverse = (yaw_err > 50.0) or (yaw_err < -125.0)
+                    else:
+                        # 方向未確定時: 開始方向から130°超(ほぼ真後ろ)
+                        is_reverse = abs(yaw_err) > 130.0
+
+                    if is_reverse:
+                        corr = _angle_diff(self._expected_yaw, gyro_yaw)
+                        yaw_limit = float(getattr(p, 'yaw_limit', 35.0))
+                        # 最短経路で期待方位へ戻す旋回指令 (最低±15で確実に復帰)
+                        raw_corr_yaw = corr * 0.6
+                        if abs(raw_corr_yaw) < 15.0:
+                            raw_corr_yaw = 15.0 if corr >= 0 else -15.0
+                        corr_yaw = int(round(max(-yaw_limit, min(yaw_limit, raw_corr_yaw))))
+
+                        self._filtered_lr = 0.0
+                        self._filtered_fb = 0.0
+                        self._filtered_yaw = float(corr_yaw)
+                        result.lr_value = 0
+                        result.forward_speed = 0
+                        result.yaw_value = corr_yaw
+                        result.is_reverse_guard = True
+                        result.tracking_state = 'reversing_guard'
+                        dir_lbl = '右回り' if self._locked_direction == 'cw' else ('左回り' if self._locked_direction == 'ccw' else '基準')
+                        result.status_message = f'逆走防止作動({dir_lbl}維持): 正規方位へ補正中 (ズレ:{yaw_err:+.0f}°)'
+
             else:
                 self._prev_target = None
                 self._prev_offset_dx = None
@@ -410,8 +558,10 @@ class LineTraceEngine:
 
                     elif lost_sec < 4.0:
                         # Phase 2: 直前見失い方向への自動スキャン探索 & 後退復帰 (0.25s〜4.0s)
-                        # 判定優先順位: 1) 直近コーナー履歴, 2) 過去の平均傾き, 3) 最終dx
-                        if had_recent_corner:
+                        # 判定優先順位: 1) ジャイロロック方向 (逆走防止ON時), 2) 直近コーナー履歴, 3) 過去の平均傾き, 4) 最終dx
+                        if anti_reverse_on and self._locked_direction in ('cw', 'ccw'):
+                            search_dir = 1 if self._locked_direction == 'cw' else -1
+                        elif had_recent_corner:
                             search_dir = 1 if self._recent_corner_dir == 'right' else -1
                         elif len(self._recent_angle_history) > 0 and abs(sum(self._recent_angle_history)) > 15.0:
                             avg_angle = sum(self._recent_angle_history) / len(self._recent_angle_history)
@@ -453,8 +603,10 @@ class LineTraceEngine:
                         result.tracking_state = 'searching'
 
                     elif lost_sec < 6.5:
-                        # Phase 3: 探索継続 (コーナー記憶中はコーナー方向を維持、それ以外は反転スキャン)
-                        if had_recent_corner:
+                        # Phase 3: 探索継続 (周回方向ロック中・コーナー記憶中はその方向を維持、それ以外は反転スキャン)
+                        if anti_reverse_on and self._locked_direction in ('cw', 'ccw'):
+                            search_dir = 1 if self._locked_direction == 'cw' else -1
+                        elif had_recent_corner:
                             search_dir = 1 if self._recent_corner_dir == 'right' else -1
                         elif self._last_seen_dx > 5.0 or self._last_seen_angle > 5.0:
                             search_dir = -1
@@ -485,7 +637,10 @@ class LineTraceEngine:
                             self._filtered_lr = 0.0
                             self._filtered_fb = 0.0
                             search_speed = getattr(p, 'search_yaw_speed', 20)
-                            rotate_dir = 1 if (self._recent_corner_dir == 'right' or self._last_seen_dx >= 0) else -1
+                            if anti_reverse_on and self._locked_direction in ('cw', 'ccw'):
+                                rotate_dir = 1 if self._locked_direction == 'cw' else -1
+                            else:
+                                rotate_dir = 1 if (self._recent_corner_dir == 'right' or self._last_seen_dx >= 0) else -1
                             self._filtered_yaw = float(rotate_dir * search_speed)
                             result.lr_value = 0
                             result.forward_speed = 0
@@ -531,13 +686,26 @@ class LineTraceEngine:
         except Exception as e:
             logger.error(f"LineTrace処理エラー: {e}")
 
-        # 周回情報をresultに反映
+        # デバッグ画面に逆走防止・ジャイロ方位HUDオーバーレイ描画
+        if debug is not None:
+            if result.is_reverse_guard:
+                h_d, _ = debug.shape[:2]
+                cv2.putText(debug, "REVERSE GUARD ACTIVE!", (10, h_d - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            if self._current_gyro_yaw is not None and self._expected_yaw is not None:
+                dir_tag = self._locked_direction.upper()
+                gyro_hud = f"GYRO:{dir_tag} Yaw:{self._current_gyro_yaw:.0f} Exp:{self._expected_yaw:.0f}"
+                cv2.putText(debug, gyro_hud, (10, 108), cv2.FONT_HERSHEY_PLAIN, 1.0, (255, 255, 0), 1)
+
+        # 周回・ジャイロ情報をresultに反映
         self.current_lap_sec = round(now - self.lap_start_time, 2) if (self.active and self.lap_start_time > 0.0) else 0.0
         result.course_type = getattr(p, 'course_type', 'square')
         result.lap_count = self.lap_count
         result.corner_pass_count = self.corner_pass_count
         result.current_lap_sec = self.current_lap_sec
         result.last_lap_sec = self.last_lap_sec
+        result.gyro_yaw_deg = self._current_gyro_yaw
+        result.expected_yaw_deg = self._expected_yaw
+        result.locked_direction = self._locked_direction
 
         self._last_result = result
         return result
@@ -594,5 +762,9 @@ class LineTraceEngine:
             'corner_pass_count': r.corner_pass_count,
             'current_lap_sec': r.current_lap_sec,
             'last_lap_sec': r.last_lap_sec,
+            'gyro_yaw_deg': r.gyro_yaw_deg,
+            'expected_yaw_deg': r.expected_yaw_deg,
+            'locked_direction': r.locked_direction,
+            'is_reverse_guard': r.is_reverse_guard,
         }
 

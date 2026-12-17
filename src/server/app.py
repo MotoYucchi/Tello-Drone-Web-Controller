@@ -62,6 +62,15 @@ async def lifespan(app: FastAPI):
         fl: FlightLogger = app_state.get('logger')
         if fl:
             fl.update_telemetry(state)
+        lt: LineTraceEngine = app_state.get('linetrace')
+        if lt and 'yaw' in state:
+            lt.update_gyro_yaw(state['yaw'])
+        tello_ctrl: TelloUDPController = app_state.get('tello')
+        if tello_ctrl:
+            if 'tof' in state:
+                tello_ctrl.status['tof'] = state['tof']
+            if 'height' in state:
+                tello_ctrl.status['height'] = state['height']
 
     app_state['state_receiver'].on_state_update = on_telemetry_update
 
@@ -122,11 +131,14 @@ async def lifespan(app: FastAPI):
 
 
             if lt.active:
-                # LineTraceEngine が決定したRC制御値 (追従・ダンピング・自動復帰サーチ) を適用
+                # LineTraceEngine が決定したRC制御値 (追従・ダンピング・逆走防止・自動復帰サーチ) を適用
                 rc = lt.get_rc_values(result)
                 tello.set_rc(rc['lr'], rc['fb'], 0, rc['yaw'])
                 if fl:
-                    mode = "linetrace" if result.detected else f"lt_{result.tracking_state}"
+                    if result.is_reverse_guard:
+                        mode = "lt_reverse_guard"
+                    else:
+                        mode = "linetrace" if result.detected else f"lt_{result.tracking_state}"
                     fl.update_rc(rc['lr'], rc['fb'], 0, rc['yaw'], mode=mode)
 
     
@@ -232,14 +244,16 @@ class LineTraceParamsRequest(BaseModel):
     v_min: int = Field(default=0, ge=0, le=255)
     v_max: int = Field(default=255, ge=0, le=255)
     gaussian_ksize: int = Field(default=5, ge=1, le=31)
-    forward_speed: int = Field(default=15, ge=0, le=100)
-    corner_forward_speed: int = Field(default=8, ge=1, le=100, description="コーナー時の前進速度 (1〜100)")
-    deadzone: float = Field(default=20.0, ge=0, le=200)
-    yaw_limit: float = Field(default=60.0, ge=0, le=100)
-    corner_recovery_back_speed: int = Field(default=10, ge=0, le=48)
+    forward_speed: int = Field(default=52, ge=38, le=64)
+    corner_forward_speed: int = Field(default=30, ge=26, le=30, description="コーナー時の前進速度 (26〜30)")
+    deadzone: float = Field(default=15.0, ge=0, le=200)
+    yaw_limit: float = Field(default=35.0, ge=0, le=100)
+    corner_recovery_back_speed: int = Field(default=30, ge=0, le=48)
     corner_memory_sec: float = Field(default=10.0, ge=0.5, le=30.0)
     lost_auto_rotate: bool = Field(default=False, description="ロスト時のホバリングで360度自動旋回探索")
-    lost_backtrack: bool = Field(default=False, description="ロスト時に直前位置まで後退復帰")
+    lost_backtrack: bool = Field(default=True, description="ロスト時に直前位置まで後退復帰")
+    anti_reverse: bool = Field(default=True, description="ジャイロYaw角による逆走防止")
+    course_direction: str = Field(default="auto", description="周回方向 (auto / cw / ccw)")
 
 class CourseSettingRequest(BaseModel):
     course_type: str = Field(default="square", description="square (四角コース: 4コーナーで1周) または other (その他)")
@@ -580,6 +594,7 @@ async def start_linetrace():
 
     if not tello.is_flying:
         raise HTTPException(400, "飛行中ではありません")
+    lt.reset_gyro_heading()
     lt.active = True
 
     if fl:
